@@ -58,6 +58,14 @@
 #include "nav2_msgs/action/navigate_to_pose.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 
+#include <sensor_msgs/msg/range.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+
+
+
 using namespace std::placeholders;
 #ifdef ELOQUENT
 #define ACTION_NAME "NavigateToPose"
@@ -140,6 +148,70 @@ private:
   bool return_to_init_;
   std::string robot_base_frame_;
   bool resuming_ = false;
+
+// === Nav2 pause/resume for avoidance ======================================
+  // Last Nav2 goal we sent (to be resent after avoidance clears)
+  nav2_msgs::action::NavigateToPose::Goal last_nav_goal_;
+  bool have_last_nav_goal_ = false;
+  geometry_msgs::msg::Point last_goal_point_; 
+
+  // Whether we paused Nav2 ourselves due to avoidance
+  bool nav_paused_due_to_avoid_ = false;
+
+  // Whether a Nav2 goal is currently active (best-effort flag)
+  bool nav_goal_active_ = false;
+
+  // Helper: ensure Nav2 is canceled before teleop
+  void ensureNavPausedForTeleop_(const char* reason);
+
+  // Helper: re-send last Nav2 goal if we paused it and area is clear
+  void maybeResendNavGoal_();
+
+  // Considered "clear enough" to hand control back to Nav2?
+  bool areaClearForNav_() const;
+
+  // Hook: call this wherever you send a new Nav2 goal so we remember it
+  void rememberLastGoal_(const nav2_msgs::action::NavigateToPose::Goal &g);
+
+  
+  // === Reactive avoidance (range-based) =====================================
+  // Subscribers for 4 range sensors
+  rclcpp::Subscription<sensor_msgs::msg::Range>::SharedPtr fl_sub_, fr_sub_, rl_sub_, rr_sub_;
+  // CmdVel publisher
+  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr vel_pub_;
+  // Publisher to pause/stop exploration (we already subscribe to this topic)
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr resume_pub_;
+  // Timer to run the avoidance state machine
+  rclcpp::TimerBase::SharedPtr avoidance_timer_;
+
+  // Latest readings + flags
+  sensor_msgs::msg::Range fl_rng_, fr_rng_, rl_rng_, rr_rng_;
+  bool got_fl_ = false, got_fr_ = false, got_rl_ = false, got_rr_ = false;
+
+  // Parameters / constants
+  double range_thresh_ = 0.15;      // meters
+  double yaw_rate_     = 1.0;       // rad/s (turn speed)
+  double fwd_speed_    = 0.15;      // m/s
+  double back_speed_   = 0.12;      // m/s
+
+  // Turning bookkeeping
+  bool   turning_      = false;
+  double turned_angle_ = 0.0;
+  rclcpp::Time last_avoid_time_;
+
+  // Callbacks & logic
+  void flCb(const sensor_msgs::msg::Range::SharedPtr msg);
+  void frCb(const sensor_msgs::msg::Range::SharedPtr msg);
+  void rlCb(const sensor_msgs::msg::Range::SharedPtr msg);
+  void rrCb(const sensor_msgs::msg::Range::SharedPtr msg);
+  void avoidanceTick();
+
+  inline bool isClose(const sensor_msgs::msg::Range &r) const {
+    return r.range > 0.0 && r.range < range_thresh_;
+  }
+  inline bool isFree(const sensor_msgs::msg::Range &r) const {
+    return r.range >= range_thresh_;
+  }
 };
 }  // namespace explore
 

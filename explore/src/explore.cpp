@@ -103,6 +103,20 @@ Explore::Explore()
       "explore/resume", 10,
       std::bind(&Explore::resumeCallback, this, std::placeholders::_1));
 
+  // === Auto-avoidance helper (inside Explore) ===============================
+  vel_pub_    = this->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+  resume_pub_ = this->create_publisher<std_msgs::msg::Bool>("explore/resume", 10);
+
+  auto sensor_qos = rclcpp::SensorDataQoS(); // BestEffort, volatile, small depth
+  fl_sub_ = this->create_subscription<sensor_msgs::msg::Range>(
+      "/range/fl", sensor_qos, std::bind(&Explore::flCb, this, std::placeholders::_1));
+  fr_sub_ = this->create_subscription<sensor_msgs::msg::Range>(
+      "/range/fr", sensor_qos, std::bind(&Explore::frCb, this, std::placeholders::_1));
+  rl_sub_ = this->create_subscription<sensor_msgs::msg::Range>(
+      "/range/rl", sensor_qos, std::bind(&Explore::rlCb, this, std::placeholders::_1));
+  rr_sub_ = this->create_subscription<sensor_msgs::msg::Range>(
+      "/range/rr", sensor_qos, std::bind(&Explore::rrCb, this, std::placeholders::_1));
+
   RCLCPP_INFO(logger_, "Waiting to connect to move_base nav2 server");
   move_base_client_->wait_for_action_server();
   RCLCPP_INFO(logger_, "Connected to move_base nav2 server");
@@ -127,6 +141,12 @@ Explore::Explore()
   exploring_timer_ = this->create_wall_timer(
       std::chrono::milliseconds((uint16_t)(1000.0 / planner_frequency_)),
       [this]() { makePlan(); });
+
+  last_avoid_time_ = this->now();
+  // avoidance_timer_ = this->create_wall_timer(
+  //     std::chrono::milliseconds(100),
+  //     std::bind(&Explore::avoidanceTick, this));
+  
   // Start exploration right away
   makePlan();
 }
@@ -237,6 +257,13 @@ void Explore::visualizeFrontiers(
   marker_array_publisher_->publish(markers_msg);
 }
 
+void Explore::rememberLastGoal_(const nav2_msgs::action::NavigateToPose::Goal &g) {
+  last_nav_goal_ = g;
+  have_last_nav_goal_ = true;
+  RCLCPP_INFO(get_logger(), "[NAV] Remembered last goal (%.2f, %.2f, yaw from quat).",
+              g.pose.pose.position.x, g.pose.pose.position.y);
+}
+
 void Explore::makePlan()
 {
   // find frontiers
@@ -295,8 +322,8 @@ void Explore::makePlan()
   // black list if we've made no progress for a long time
   if ((this->now() - last_progress_ >
       tf2::durationFromSec(progress_timeout_)) && !resuming_) {
-    frontier_blacklist_.push_back(target_position);
-    RCLCPP_DEBUG(logger_, "Adding current goal to black list");
+    // frontier_blacklist_.push_back(target_position);
+    // RCLCPP_DEBUG(logger_, "Adding current goal to black list");
     makePlan();
     return;
   }
@@ -319,6 +346,9 @@ void Explore::makePlan()
   goal.pose.pose.orientation.w = 1.;
   goal.pose.header.frame_id = costmap_client_.getGlobalFrameID();
   goal.pose.header.stamp = this->now();
+
+  last_goal_point_ = goal.pose.pose.position;  // remember for result callback
+  rememberLastGoal_(goal);   // <-- add this line
 
   auto send_goal_options =
       rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SendGoalOptions();
@@ -374,15 +404,24 @@ void Explore::reachedGoal(const NavigationGoalHandle::WrappedResult& result,
       break;
     case rclcpp_action::ResultCode::ABORTED:
       RCLCPP_DEBUG(logger_, "Goal was aborted");
-      frontier_blacklist_.push_back(frontier_goal);
-      RCLCPP_DEBUG(logger_, "Adding current goal to black list");
+      
+      (void) frontier_goal;
+      // avoidanceTick();
+      break;
+
+      // frontier_blacklist_.push_back(frontier_goal);
+      // RCLCPP_DEBUG(logger_, "Adding current goal to black list");
       // If it was aborted probably because we've found another frontier goal,
       // so just return and don't make plan again
-      return;
+      // return;
     case rclcpp_action::ResultCode::CANCELED:
       RCLCPP_DEBUG(logger_, "Goal was canceled");
-      // If goal canceled might be because exploration stopped from topic. Don't make new plan.
-      return;
+      
+      // avoidanceTick();
+      break;
+      
+      // // [OLD] If goal canceled might be because exploration stopped from topic. Don't make new plan.
+      //return; 
     default:
       RCLCPP_WARN(logger_, "Unknown result code from move base nav2");
       break;
@@ -424,6 +463,185 @@ void Explore::resume()
   exploring_timer_->reset();
   // Resume immediately
   makePlan();
+}
+
+void Explore::ensureNavPausedForTeleop_(const char* reason)
+{
+  if (!nav_paused_due_to_avoid_) {
+    if (move_base_client_ && move_base_client_->action_server_is_ready()) {
+      RCLCPP_WARN(get_logger(), "[AVOID] Pausing Nav2 (reason: %s) before publishing /cmd_vel.", reason);
+      move_base_client_->async_cancel_all_goals();
+      nav_paused_due_to_avoid_ = true;
+      nav_goal_active_ = false;
+
+      // Also tell explorer to pause
+      std_msgs::msg::Bool b; b.data = false;
+      resume_pub_->publish(b);
+    } else {
+      RCLCPP_WARN(get_logger(), "[AVOID] Wanted to pause Nav2 but action server not ready.");
+    }
+  }
+}
+
+bool Explore::areaClearForNav_() const
+{
+  // "Clear" means no sensor is below threshold (i.e., not too close anywhere).
+  return !(isClose(fl_rng_) || isClose(fr_rng_) || isClose(rl_rng_) || isClose(rr_rng_));
+}
+
+void Explore::maybeResendNavGoal_()
+{
+  if (nav_paused_due_to_avoid_ && have_last_nav_goal_ && areaClearForNav_()) {
+    if (move_base_client_ && move_base_client_->action_server_is_ready()) {
+      RCLCPP_INFO(get_logger(), "[AVOID] Area clear again. Re-sending previous Nav2 goal.");
+      auto send_opts = rclcpp_action::Client<nav2_msgs::action::NavigateToPose>::SendGoalOptions();
+      send_opts.result_callback = [this](const rclcpp_action::ClientGoalHandle<nav2_msgs::action::NavigateToPose>::WrappedResult &res) {
+        this->reachedGoal(res, this->last_goal_point_);
+      };
+      move_base_client_->async_send_goal(last_nav_goal_, send_opts);
+      nav_goal_active_ = true;
+
+      // Allow exploration again
+      std_msgs::msg::Bool b; b.data = true;
+      resume_pub_->publish(b);
+
+      nav_paused_due_to_avoid_ = false;
+    } else {
+      RCLCPP_WARN(get_logger(), "[AVOID] Tried to resend goal, but Nav2 action server not ready.");
+    }
+  }
+}
+
+// === Auto-avoidance helper node ============================================
+// Listens to 4 range sensors and applies a simple reactive obstacle avoidance.
+// Cancels Nav2 goals and pauses exploration when boxed in.
+//
+// Topics in:  /range/fl, /range/fr, /range/rl, /range/rr   (sensor_msgs/Range)
+// Topic out:  /cmd_vel                                     (geometry_msgs/Twist)
+// Control:    publish std_msgs/Bool on "explore/resume" (false to pause)
+
+void Explore::flCb(const sensor_msgs::msg::Range::SharedPtr msg) { fl_rng_ = *msg; got_fl_ = true; }
+void Explore::frCb(const sensor_msgs::msg::Range::SharedPtr msg) { fr_rng_ = *msg; got_fr_ = true; }
+void Explore::rlCb(const sensor_msgs::msg::Range::SharedPtr msg) { rl_rng_ = *msg; got_rl_ = true; }
+void Explore::rrCb(const sensor_msgs::msg::Range::SharedPtr msg) { rr_rng_ = *msg; got_rr_ = true; }
+
+void Explore::avoidanceTick()
+{
+  // Need all 4 sensors
+  if (!(got_fl_ && got_fr_ && got_rl_ && got_rr_)) {
+    RCLCPP_DEBUG_THROTTLE(get_logger(), *get_clock(), 2000,
+      "[AVOID] Waiting sensors: fl=%d fr=%d rl=%d rr=%d", got_fl_, got_fr_, got_rl_, got_rr_);
+    return;
+  }
+
+  const bool front_blocked = isClose(fl_rng_) || isClose(fr_rng_);
+  const bool rear_blocked  = isClose(rl_rng_) || isClose(rr_rng_);
+  const bool left_blocked  = isClose(fl_rng_) || isClose(rl_rng_);
+  const bool right_blocked = isClose(fr_rng_) || isClose(rr_rng_);
+  const bool all_blocked   = isClose(fl_rng_) && isClose(fr_rng_) && isClose(rl_rng_) && isClose(rr_rng_);
+
+  RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+    "[AVOID] Ranges m: fl=%.2f fr=%.2f rl=%.2f rr=%.2f | T=%.2f",
+    fl_rng_.range, fr_rng_.range, rl_rng_.range, rr_rng_.range, range_thresh_);
+  RCLCPP_DEBUG_THROTTLE(get_logger(), *get_clock(), 1000,
+    "[AVOID] blocked? front=%d rear=%d left=%d right=%d all=%d turning=%d angle=%.1f deg paused=%d",
+    front_blocked, rear_blocked, left_blocked, right_blocked, all_blocked, turning_,
+    turned_angle_ * 180.0 / M_PI, nav_paused_due_to_avoid_);
+
+  geometry_msgs::msg::Twist cmd;
+
+  // (0) If we previously paused Nav2, try to resume it when clear
+  maybeResendNavGoal_();
+
+  // (1) Fully boxed in -> stop, cancel Nav2, pause exploration
+  if (all_blocked) {
+    ensureNavPausedForTeleop_("boxed_in");
+    cmd.linear.x = 0.0; cmd.angular.z = 0.0;
+    vel_pub_->publish(cmd);
+    RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1500, "[AVOID] Boxed in. Stopping and pausing exploration.");
+    turning_ = false; turned_angle_ = 0.0;
+    return;
+  }
+
+  // Integrate rotation
+  const rclcpp::Time now_t = this->now();
+  double dt = (now_t - last_avoid_time_).seconds();
+  if (dt < 0.0) dt = 0.0;
+  last_avoid_time_ = now_t;
+
+  // (2) Rotation search if front AND rear blocked, or if we're already turning
+  if ((front_blocked && rear_blocked) || turning_) {
+    ensureNavPausedForTeleop_("rotation_search");
+    turning_ = true;
+    const double yaw = yaw_rate_; // rad/s
+    cmd.angular.z = (left_blocked && !right_blocked) ? -yaw : yaw; // turn away from more blocked side
+    cmd.linear.x  = 0.0;
+    turned_angle_ += std::abs(cmd.angular.z) * dt;
+    vel_pub_->publish(cmd);
+
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+      "[AVOID] Rotating in place: wz=%.2f rad/s (accum=%.0f deg).", cmd.angular.z, turned_angle_*180.0/M_PI);
+
+    // Full 360° with no exit -> stop exploration
+    if (turned_angle_ >= 2.0 * M_PI) {
+      cmd.angular.z = 0.0; vel_pub_->publish(cmd);
+      RCLCPP_WARN(get_logger(), "[AVOID] 360° search failed. Cancel Nav2 & pause exploration.");
+      ensureNavPausedForTeleop_("360_no_exit");
+    }
+    return;
+  }
+
+  // (3) Both sides blocked -> back up if rear free, else rotate in place
+  if (left_blocked && right_blocked) {
+    if (!rear_blocked) {
+      ensureNavPausedForTeleop_("side_blocked_back_up");
+      cmd.linear.x = -back_speed_; cmd.angular.z = 0.0; vel_pub_->publish(cmd);
+      RCLCPP_INFO(get_logger(), "[AVOID] Sides blocked -> backing up (%.2f m/s).", -back_speed_);
+    } else {
+      ensureNavPausedForTeleop_("side_blocked_rotate");
+      cmd.linear.x = 0.0; cmd.angular.z = yaw_rate_; turning_ = true; vel_pub_->publish(cmd);
+      RCLCPP_INFO(get_logger(), "[AVOID] Sides+rear blocked -> rotating.");
+    }
+    return;
+  }
+
+  // (4) One front sensor blocked -> pure angular turn away (no linear)
+  if (isClose(fr_rng_) && !isClose(fl_rng_)) {
+    ensureNavPausedForTeleop_("fr_blocked_turn_left");
+    cmd.angular.z = +yaw_rate_; cmd.linear.x = 0.0; turning_ = true; vel_pub_->publish(cmd);
+    RCLCPP_INFO(get_logger(), "[AVOID] FR blocked -> turning LEFT (wz=%.2f).", cmd.angular.z);
+    return;
+  }
+  if (isClose(fl_rng_) && !isClose(fr_rng_)) {
+    ensureNavPausedForTeleop_("fl_blocked_turn_right");
+    cmd.angular.z = -yaw_rate_; cmd.linear.x = 0.0; turning_ = true; vel_pub_->publish(cmd);
+    RCLCPP_INFO(get_logger(), "[AVOID] FL blocked -> turning RIGHT (wz=%.2f).", cmd.angular.z);
+    return;
+  }
+
+  // (5) Move forward only if front is free
+  if (!front_blocked && (isFree(fl_rng_) || isFree(fr_rng_))) {
+    ensureNavPausedForTeleop_("forward_through_gap");
+    cmd.linear.x =  fwd_speed_; cmd.angular.z = 0.0; vel_pub_->publish(cmd);
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+                         "[AVOID] Forward (%.2f m/s).", fwd_speed_);
+    return;
+  }
+
+  // (6) Move backward only if rear is free
+  if (!rear_blocked && (isFree(rl_rng_) || isFree(rr_rng_))) {
+    ensureNavPausedForTeleop_("backward_through_gap");
+    cmd.linear.x = -back_speed_; cmd.angular.z = 0.0; vel_pub_->publish(cmd);
+    RCLCPP_INFO(get_logger(), "[AVOID] Backward (%.2f m/s).", -back_speed_);
+    return;
+  }
+
+  // (7) Otherwise stop (and if clear, maybe hand back to Nav2)
+  cmd.linear.x = 0.0; cmd.angular.z = 0.0; vel_pub_->publish(cmd);
+  RCLCPP_DEBUG(get_logger(), "[AVOID] No safe motion -> stop.");
+
+  // Try to resume Nav2 if we can
+  maybeResendNavGoal_();
 }
 
 }  // namespace explore
